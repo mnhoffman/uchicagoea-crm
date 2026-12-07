@@ -343,22 +343,125 @@ var INITIAL_ROUTE = '';
 </template>
 
 <script>
+/*
+ * Asking for a screen's data before the screen does, so the answer is already
+ * on its way. Each server request costs about a second of start-up, so this
+ * saves a wait whenever we can guess the next request.
+ *
+ * Rules: an answer is used once, for the exact same function and arguments,
+ * within 60 seconds. Only reads in PREFETCHABLE are stored. Any write clears
+ * the store, and nothing is stored while a write is in flight, so a list
+ * fetched before a tick landed is never shown after it. A prefetch that fails
+ * is dropped quietly; the screen then asks as usual.
+ */
+var PREFETCHABLE = ['api_eventsForWhoCame', 'api_whoCame', 'api_getProfile', 'api_getFullProfile', 'api_getGroup',
+  'api_myReachouts', 'api_aboutQueue', 'api_mySessions', 'api_session'];
+var PREFETCH_MS = 60000;
+
+var Prefetch = (function () {
+  var store = {}, writes = 0;
+  function key(name, args) { return name + ' ' + JSON.stringify(args || []); }
+  return {
+    start: function (name, args, send, now) {
+      if (writes > 0 || PREFETCHABLE.indexOf(name) === -1) return;
+      var k = key(name, args);
+      var entry = { at: now, p: null };
+      entry.p = Promise.resolve().then(send);
+      entry.p.catch(function () { if (store[k] === entry) delete store[k]; });
+      store[k] = entry;
+    },
+    take: function (name, args, now) {
+      var k = key(name, args), entry = store[k];
+      if (!entry) return null;
+      delete store[k];
+      return now - entry.at < PREFETCH_MS ? entry.p : null;
+    },
+    writeStarted: function () { writes += 1; store = {}; },
+    clear: function () { store = {}; },   // signing in or out: answers fetched for the last token are not this person's
+    writeEnded: function () { writes = Math.max(0, writes - 1); }
+  };
+})();
+
+/** The read a screen makes first, for the route in the address (without the token), or null. */
+function firstCallFor(hash) {
+  var h = String(hash || '');
+  var i = h.indexOf('/');
+  var name = i === -1 ? h : h.slice(0, i);
+  var arg = i === -1 ? '' : h.slice(i + 1);
+  try { arg = decodeURIComponent(arg); } catch (e) { return null; }
+  if (name === 'whocame') return arg ? ['api_whoCame', [arg]] : ['api_eventsForWhoCame', []];
+  if (name === 'session') {
+    var parts = arg.split('/');
+    return parts[0] && parts[1] ? ['api_session', [parts[0], parts[1]]] : ['api_mySessions', []];
+  }
+  if (name === 'reachouts') return ['api_myReachouts', []];
+  if (name === 'about') return ['api_aboutQueue', []];
+  if (!arg) return null;
+  if (name === 'p') return ['api_getProfile', [arg]];
+  if (name === 'full') return ['api_getFullProfile', [arg]];
+  if (name === 'group') return ['api_getGroup', [arg]];
+  return null;
+}
+</script>
+
+<script>
 /* ---------- core: token, server calls, small helpers ---------- */
 var TOKEN_KEY = 'crm_token';
 var state = { me: null, boot: null, lastRoute: 'people' };
 
 function getToken() { try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; } }
-function setToken(t) { try { localStorage.setItem(TOKEN_KEY, t); } catch (e) {} }
-function clearToken() { try { localStorage.removeItem(TOKEN_KEY); } catch (e) {} }
+function setToken(t) { Prefetch.clear(); try { localStorage.setItem(TOKEN_KEY, t); } catch (e) {} }
+function clearToken() { Prefetch.clear(); try { localStorage.removeItem(TOKEN_KEY); } catch (e) {} }
 
 /** Call a server api_* function with the token prepended. Rejects on error. */
 function api(name) {
   var args = Array.prototype.slice.call(arguments, 1);
-  var p = rawCall.apply(null, [name, getToken()].concat(args));
+  var token = getToken();
+  function send() { return rawCall.apply(null, [name, token].concat(args)); }
+  var p;
+  if (PREFETCHABLE.indexOf(name) !== -1) {
+    var pre = Prefetch.take(name, args, Date.now());
+    p = pre ? pre.catch(function () { return send(); }) : send();   // a failed prefetch: just ask again
+  } else if (QUIET_READS.indexOf(name) !== -1) {
+    p = send();
+  } else {
+    Prefetch.writeStarted();                  // anything else may change data: drop stored answers
+    p = send();
+    p.then(Prefetch.writeEnded, Prefetch.writeEnded);
+  }
   if (typeof WRITE_CALLS !== 'undefined' && WRITE_CALLS.indexOf(name) !== -1) {
     p.then(function () { refreshPeopleList(true); }, function () {});
   }
   return p;
+}
+/** Reads that are not prefetched but run in the background or while typing; they must not drop stored answers. */
+var QUIET_READS = ['api_peopleList', 'api_searchNotes'];
+/** Like rawCall, but a failure never signs anyone out: for prefetches, whose errors are dropped. */
+function quietCall(name, args) {
+  return new Promise(function (resolve, reject) {
+    var runner = google.script.run.withSuccessHandler(resolve).withFailureHandler(reject);
+    runner[name].apply(runner, args);
+  });
+}
+/** Ask for a read now so the screen that needs it finds the answer on its way (see prefetch.js). */
+function prefetchCall(name, args) {
+  var token = getToken();
+  if (!token) return;
+  Prefetch.start(name, args, function () { return quietCall(name, [token].concat(args)); }, Date.now());
+}
+/**
+ * Sign-in check plus, for the board, everything the screens need: {me, boot}. A server
+ * older than api_start (a rollback, or the page published first) gets the two old requests.
+ */
+function startCall() {
+  var token = getToken();
+  return rawCall('api_start', token).catch(function (err) {
+    if (!/No such function api_start/.test((err && err.message) || '')) throw err;
+    return rawCall('api_me', token).then(function (me) {
+      if (me.role !== 'board') return { me: me, boot: null };
+      return rawCall('api_bootstrap', token).then(function (b) { return { me: me, boot: b }; });
+    });
+  });
 }
 /** Call a server function with exactly the given arguments. */
 function rawCall(name) {
@@ -535,10 +638,12 @@ function showStartError(err) {
 function start() {
   if (!getToken()) return showSignin();
   var me;
-  rawCall('api_me', getToken()).then(function (m) {
-    me = m;
-    if (me.role !== 'board') return null;      // facilitators: attendance screens only, no board data
-    return api('api_bootstrap').then(function (b) { state.boot = b; });
+  var startup = startCall();
+  var first = firstCallFor(INITIAL_ROUTE || (location.hash || '').slice(1));
+  if (first) prefetchCall(first[0], first[1]);   // the screen's data, alongside start-up
+  startup.then(function (s) {
+    me = s.me;
+    if (s.boot) state.boot = s.boot;           // null for facilitators: attendance screens only, no board data
   }).then(function () {
     state.me = me;            // only once everything the screens need has arrived
     $('#signin').hidden = true; $('#app').hidden = false;
@@ -1482,6 +1587,7 @@ Screens.whocame = function (eventId) {
         '<label class="field"><span>Date</span><input type="date" id="wc-new-date" value="' + todayIso() + '"></label></div>' +
         '<button class="btn" id="wc-new-add">Add event</button></div></div>';
     $('#wc-list').innerHTML = html;
+    d.today.slice(0, 3).forEach(function (e) { prefetchCall('api_whoCame', [e.id]); });   // tapping one is then quick
     $('#wc-new-add').addEventListener('click', function () {
       var btn = this; btn.disabled = true;
       api('api_createEvent', { name: $('#wc-new-name').value, type: $('#wc-new-type').value, date: $('#wc-new-date').value })
