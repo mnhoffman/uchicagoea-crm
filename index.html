@@ -444,21 +444,35 @@ function showSignin() {
   $('#signin-ask').hidden = false;
   $('#signin-sent').hidden = true;
 }
-$('#signin-form').addEventListener('submit', function (ev) {
-  ev.preventDefault();
+/** Ignores repeat calls while the last one is still running (Enter plus a click, or autofill submitting). */
+function oneAtATime(fn) {
+  var busy = false;
+  return function () {
+    if (busy) return;
+    busy = true;
+    var self = this, args = arguments;
+    return Promise.resolve().then(function () { return fn.apply(self, args); })
+      .then(function (v) { busy = false; return v; }, function (e) { busy = false; throw e; });
+  };
+}
+var requestLink = oneAtATime(function () {
   var email = $('#signin-email').value.trim();
   var btn = $('#signin-send'); btn.disabled = true;
-  rawCall('api_requestLink', email, INITIAL_ROUTE || (location.hash || '').slice(1)).then(function () {
+  return rawCall('api_requestLink', email, INITIAL_ROUTE || (location.hash || '').slice(1)).then(function () {
     $('#signin-ask').hidden = true; $('#signin-sent').hidden = false;
   }).catch(function () { toast('Something went wrong. Try again.'); }).then(function () { btn.disabled = false; });
 });
-$('#code-form').addEventListener('submit', function (ev) {
-  ev.preventDefault();
-  rawCall('api_redeemCode', $('#signin-email').value.trim(), $('#signin-code').value).then(function (r) {
+var redeemCode = oneAtATime(function () {
+  var btn = $('#code-form button'); btn.disabled = true; btn.textContent = 'Checking...';
+  $('#code-error').hidden = true;
+  return rawCall('api_redeemCode', $('#signin-email').value.trim(), $('#signin-code').value).then(function (r) {
     if (r && r.ok) { setToken(r.token); start(); }
     else $('#code-error').hidden = false;
-  }).catch(function () { toast('Could not reach the server. Try again.'); });
+  }).catch(function () { toast('Could not reach the server. Try again.'); })
+    .then(function () { btn.disabled = false; btn.textContent = 'Sign in'; });
 });
+$('#signin-form').addEventListener('submit', function (ev) { ev.preventDefault(); requestLink(); });
+$('#code-form').addEventListener('submit', function (ev) { ev.preventDefault(); redeemCode(); });
 $('#signin-again').addEventListener('click', showSignin);
 
 /* ---------- routing ---------- */
